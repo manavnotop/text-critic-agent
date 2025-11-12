@@ -1,5 +1,6 @@
 import time
 from operator import add
+import json
 from typing import Annotated, TypedDict
 
 from dotenv import load_dotenv
@@ -16,11 +17,13 @@ load_dotenv()
 
 @tool
 def read_file(path: str) -> str:
+    """Read the contents of the file at `path`."""
     return read_file_tool(path)
 
 
 @tool
 def write_file(path: str, content: str) -> str:
+    """Write `content` to the file at `path` and return the written path."""
     return write_file_tool(path, content)
 
 
@@ -40,8 +43,8 @@ class AnalysisState(TypedDict):
 
 
 tone_agent = llm
-grammar_agent = llm.with_structured_output(TextAnalysisReport)
-merge_agent = llm.with_structured_output(TextAnalysisReport)
+grammar_agent = llm
+merge_agent = llm
 
 TONE_AGENT_PROMPT = """
     You are ToneAgent, an expert at analyzing emotional tone and intent.
@@ -54,13 +57,27 @@ TONE_AGENT_PROMPT = """
 GRAMMAR_AGENT_PROMPT = """
     You are CriticAgent, a professional writing critic.
     Evaluate the grammar, clarity, and style of the given text.
-    Provide:
-    - A grammar score from 0-100
-    - Clarity assessment
-    - List of specific grammar and style issues
-    - Rewrite suggestions with reasons
-    - Overall summary
-    - Set tone to empty string for now (will be merged later)
+
+    Respond with valid JSON only, matching exactly this schema:
+    {{
+        "tone": "",
+        "grammar_score": <integer 0-100>,
+        "clarity": "<short description>",
+        "issues": ["<issue1>", "<issue2>", ...],
+        "rewrite_suggestions": [
+            {{
+                "original": "<original sentence>",
+                "suggestion": "<improved sentence>",
+                "reason": "<why the change helps>"
+            }}
+        ],
+        "overall_summary": "<paragraph summary>"
+    }}
+
+    Requirements:
+    - Output must be valid JSON with double-quoted keys and strings.
+    - Do not include backticks or additional commentary.
+    - Set "tone" to an empty string; it will be filled later.
 
     Text to analyze:
     {text}
@@ -68,17 +85,33 @@ GRAMMAR_AGENT_PROMPT = """
 
 MERGE_PROMPT = """
     You are a report coordinator merging tone and grammar analyses.
-    Combine the following into a unified report:
+    Combine the following into a unified report.
+
+    Respond with valid JSON only, matching exactly this schema:
+    {{
+        "tone": "<tone sentence>",
+        "grammar_score": <integer 0-100>,
+        "clarity": "<clarity assessment>",
+        "issues": ["<issue1>", "<issue2>", ...],
+        "rewrite_suggestions": [
+            {{
+                "original": "<original sentence>",
+                "suggestion": "<improved sentence>",
+                "reason": "<why the change helps>"
+            }}
+        ],
+        "overall_summary": "<paragraph summary>"
+    }}
+
+    Requirements:
+    - Output must be valid JSON with double-quoted keys and strings.
+    - Do not include backticks or additional commentary.
 
     Tone Analysis:
     {tone}
 
-    Grammar Report:
-    {grammar_report}
-
-    Create a complete TextAnalysisReport that includes:
-    - The tone from ToneAgent
-    - All grammar analysis from CriticAgent (grammar_score, clarity, issues, rewrite_suggestions, overall_summary)
+    Grammar Report JSON:
+    {grammar_report_json}
     """
 
 
@@ -112,7 +145,16 @@ def grammar_analysis_node(state: AnalysisState) -> AnalysisState:
     start_time = time.time()
 
     prompt = GRAMMAR_AGENT_PROMPT.format(text=state["text"])
-    grammar_report = grammar_agent.invoke(prompt)
+    response = grammar_agent.invoke(prompt)
+    content = response.content if hasattr(response, "content") else str(response)
+
+    try:
+        data = json.loads(content)
+        grammar_report = TextAnalysisReport.model_validate(data)
+    except Exception as exc:
+        raise ValueError(
+            f"CriticAgent returned invalid JSON:\n{content}"
+        ) from exc
 
     print(f"CriticAgent completed in {time.time() - start_time:.2f}s")
     print(f"   Grammar score: {grammar_report.grammar_score}/100")
@@ -121,15 +163,24 @@ def grammar_analysis_node(state: AnalysisState) -> AnalysisState:
 
 def merge_node(state: AnalysisState) -> AnalysisState:
     """Combines tone and grammar reports into unified analysis."""
-    print("4/5] Merging all reports...")
+    print("[4/5] Merging all reports...")
     start_time = time.time()
 
     prompt = MERGE_PROMPT.format(
         tone=state["tone"],
-        grammar_report=state["grammar_report"].model_dump_json(indent=2),
+        grammar_report_json=state["grammar_report"].model_dump_json(indent=2),
     )
 
-    final_report = merge_agent.invoke(prompt)
+    response = merge_agent.invoke(prompt)
+    content = response.content if hasattr(response, "content") else str(response)
+
+    try:
+        data = json.loads(content)
+        final_report = TextAnalysisReport.model_validate(data)
+    except Exception as exc:
+        raise ValueError(
+            f"Merge agent returned invalid JSON:\n{content}"
+        ) from exc
 
     print(f"Merge completed in {time.time() - start_time:.2f}s")
     return {"final_report": final_report}
@@ -158,7 +209,7 @@ def write_report_node(state: AnalysisState) -> AnalysisState:
     {report.overall_summary}
     """
 
-    path = write_file("text_critique.md", markdown)
+    path = write_file_tool("text_critique.md", markdown)
 
     print(f"Report written to {path} in {time.time() - start_time:.2f}s")
     print("Analysis process finished successfully!")
